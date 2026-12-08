@@ -247,6 +247,20 @@ function pollProgress() {
                 return;
             }
 
+            if (data.status === 'no_space') {
+                clearInterval(interval);
+                pollProgress._timer = null;
+                var cb3 = document.getElementById('btnCancelDownload');
+                if (cb3) cb3.style.display = 'none';
+                var savedNs = (typeof data.saved === 'number') ? data.saved : data.done;
+                document.getElementById('progressText').textContent =
+                    'Загрузка остановлена: ' + (data.error || 'мало места на диске') +
+                    '. Сохранено ' + savedNs + ' из ' + data.total +
+                    '. Освободите место и повторите.';
+                document.getElementById('progressFile').textContent = '';
+                return;
+            }
+
             if (data.status === 'completed') {
                 clearInterval(interval);
                 pollProgress._timer = null;

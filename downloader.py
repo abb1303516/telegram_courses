@@ -5,6 +5,7 @@ Handles connecting, listing chats, and downloading media files.
 
 import os
 import logging
+import shutil
 from urllib.parse import urlparse
 from datetime import datetime
 
@@ -240,10 +241,14 @@ class TelegramDownloader:
             }
 
         elif isinstance(media, MessageMediaPhoto):
+            sizes = getattr(getattr(media, "photo", None), "sizes", None) or []
             return {
                 "msg_id": message.id,
                 "filename": f"photo_{message.id}.jpg",
                 "size": 0,
+                # Telegram gives no exact size for photos; the largest known
+                # variant is used to estimate space before downloading.
+                "size_est": max((getattr(s, "size", 0) or 0 for s in sizes), default=0),
                 "type": "photo",
                 "mime": "image/jpeg",
                 "date": message.date.isoformat(),
@@ -361,23 +366,34 @@ class TelegramDownloader:
             "bytes_done": 0,
             "bytes_total": file_size,
             "errors": [],
+            "error": "",
         }
 
         cancelled = False
+        no_space = False
         pool = self._new_pool()
         # try/finally guarantees the downloading flag is always reset, even if
         # get_entity/makedirs raise — otherwise the whole subsystem would wedge.
         # Partial files are removed by _download_message itself.
         try:
             os.makedirs(course_dir, exist_ok=True)
-            entity = await self.client.get_entity(chat_id)
-            message = await self.client.get_messages(entity, ids=msg_id)
-            if message and message.media:
-                if await self._download_message(message, filepath, course_id, pool,
-                                                is_deleted):
-                    logger.info(f"Downloaded: {filename}")
-                    self.progress[course_id]["saved"] = 1
-                self.progress[course_id]["done"] = 1
+            reserve = Config.MIN_FREE_MB * MB
+            free = shutil.disk_usage(course_dir).free
+            if free < file_size + reserve:
+                no_space = True
+                message = (f"свободно {free // MB} МБ, "
+                           f"нужно {(file_size + reserve) // MB} МБ с резервом")
+                logger.error(f"Download stopped, not enough space: {message}")
+                self.progress[course_id]["error"] = message
+            else:
+                entity = await self.client.get_entity(chat_id)
+                message = await self.client.get_messages(entity, ids=msg_id)
+                if message and message.media:
+                    if await self._download_message(message, filepath, course_id, pool,
+                                                    is_deleted):
+                        logger.info(f"Downloaded: {filename}")
+                        self.progress[course_id]["saved"] = 1
+                    self.progress[course_id]["done"] = 1
         except DownloadCancelled:
             logger.info(f"Download cancelled: {filename}")
             cancelled = True
@@ -387,7 +403,10 @@ class TelegramDownloader:
                 {"file": filename, "error": str(e)}
             )
         finally:
-            self.progress[course_id]["status"] = "cancelled" if cancelled else "completed"
+            if no_space:
+                self.progress[course_id]["status"] = "no_space"
+            else:
+                self.progress[course_id]["status"] = "cancelled" if cancelled else "completed"
             self.progress[course_id]["current_file"] = ""
             self.downloading = False
             self.cancel_requested = False
@@ -414,9 +433,11 @@ class TelegramDownloader:
             "bytes_done": 0,
             "bytes_total": 0,
             "errors": [],
+            "error": "",
         }
 
         cancelled = False
+        no_space = False
         # Connections are opened on the first large file and reused for the rest
         pool = self._new_pool()
         # Outer try/finally guarantees the downloading flag is always reset,
@@ -441,6 +462,19 @@ class TelegramDownloader:
                         self.progress[course_id]["done"] = i + 1
                         self.progress[course_id]["saved"] += 1
                         continue
+
+                # Never take the last free megabytes: the OS needs them more
+                # than one more lecture.
+                reserve = Config.MIN_FREE_MB * MB
+                need = (file_info.get("size") or 0) + reserve
+                free = shutil.disk_usage(course_dir).free
+                if free < need:
+                    no_space = True
+                    message = (f"свободно {free // MB} МБ, "
+                               f"нужно {need // MB} МБ с резервом")
+                    logger.error(f"Download stopped, not enough space: {message}")
+                    self.progress[course_id]["error"] = message
+                    break
 
                 self.progress[course_id]["current_file"] = filename
                 self.progress[course_id]["bytes_done"] = 0
@@ -474,7 +508,10 @@ class TelegramDownloader:
             logger.error(f"Download course failed: {e}")
             self.progress[course_id]["errors"].append({"file": "", "error": str(e)})
         finally:
-            self.progress[course_id]["status"] = "cancelled" if cancelled else "completed"
+            if no_space:
+                self.progress[course_id]["status"] = "no_space"
+            else:
+                self.progress[course_id]["status"] = "cancelled" if cancelled else "completed"
             self.progress[course_id]["current_file"] = ""
             self.downloading = False
             self.cancel_requested = False

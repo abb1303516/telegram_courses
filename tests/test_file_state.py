@@ -164,5 +164,69 @@ class DeleteEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
 
+class SpaceGuardTests(unittest.TestCase):
+    def test_expected_size_uses_best_known_value(self):
+        self.assertEqual(app_module._expected_size({"size": 100}), 100)
+        self.assertEqual(
+            app_module._expected_size({"size": 0, "size_est": 5000, "type": "photo"}),
+            5000,
+        )
+        self.assertEqual(
+            app_module._expected_size({"size": 0, "type": "photo"}),
+            2 * 1024 * 1024,
+        )
+        self.assertEqual(
+            app_module._expected_size({"size": 0, "type": "text"}),
+            0,
+        )
+
+    def test_space_problem_only_when_reserve_is_not_left(self):
+        self.assertIsNone(app_module._space_problem(100, 1000, 200))
+        self.assertIsNotNone(app_module._space_problem(900, 1000, 200))
+
+
+class DownloadGuardTests(unittest.TestCase):
+    """The download endpoint must refuse before a run fills the disk."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_download = Config.DOWNLOAD_DIR
+        self._old_data = Config.DATA_FILE
+        self._old_reserve = Config.MIN_FREE_MB
+        Config.DOWNLOAD_DIR = os.path.join(self._tmp.name, "downloads")
+        Config.DATA_FILE = os.path.join(self._tmp.name, "data.json")
+
+        self.course_id = "course_1"
+        os.makedirs(app_module._course_dir(self.course_id))
+        with open(Config.DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump({"courses": {self.course_id: {
+                "title": "t",
+                "chat_id": 1,
+                "total_files": 1,
+                "files": [{"msg_id": 20, "filename": "big.mp4", "size": 10}],
+            }}}, f)
+
+        app_module.app.config.update(TESTING=True)
+        self.client = app_module.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["logged_in"] = True
+            sess["_csrf_token"] = "test-token"
+
+    def tearDown(self):
+        Config.DOWNLOAD_DIR = self._old_download
+        Config.DATA_FILE = self._old_data
+        Config.MIN_FREE_MB = self._old_reserve
+        self._tmp.cleanup()
+
+    def test_refuses_when_reserve_does_not_fit(self):
+        Config.MIN_FREE_MB = 10 ** 9  # a reserve no disk can satisfy
+        response = self.client.post(
+            "/api/course/download", json={},
+            headers={"X-CSRF-Token": "test-token"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Мало места", response.get_json()["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

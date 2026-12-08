@@ -264,6 +264,34 @@ def _disk_usage() -> dict:
     return {"total": usage.total, "used": usage.used, "free": usage.free}
 
 
+def _expected_size(entry: dict) -> int:
+    """Bytes this entry will need on disk.
+
+    Photos carry no exact size from Telegram, so the largest known photo size
+    or a conservative default is used; the per-file check in the download run
+    covers the rest.
+    """
+    size = entry.get("size") or 0
+    size_est = entry.get("size_est") or 0
+    if size or size_est:
+        return max(size, size_est)
+    if entry.get("type") == "photo":
+        return 2 * 1024 * 1024
+    return 0
+
+
+def _reserve_bytes() -> int:
+    return Config.MIN_FREE_MB * 1024 * 1024
+
+
+def _space_problem(expected: int, free: int, reserve: int) -> str | None:
+    """Message explaining why the space is not enough, or None when it is."""
+    if free - expected >= reserve:
+        return None
+    return (f"Мало места: нужно {_fmt_size(expected)}, свободно {_fmt_size(free)}, "
+            f"резерв под систему {_fmt_size(reserve)}")
+
+
 def _pending_entries(course: dict, course_dir: str,
                      selected: set | None = None) -> list[dict]:
     """Entries that still need a file: nothing on disk and not deleted."""
@@ -397,6 +425,8 @@ def index():
     known = {f["filename"] for f in files if f.get("filename")}
     extra_count, extra_bytes = _list_extra(course_dir, known)
     disk = _disk_usage()
+    pending_bytes = sum(_expected_size(f) for f in files if f["state"] == "missing")
+    space_problem = _space_problem(pending_bytes, disk["free"], _reserve_bytes())
 
     return render_template(
         "main.html",
@@ -405,6 +435,8 @@ def index():
         files=files,
         entry_count=len(files) - stats["text"],
         pending_count=stats["missing"],
+        pending_fmt=_fmt_size(pending_bytes),
+        space_problem=space_problem,
         on_server_count=stats["on_server"],
         on_server_bytes=_fmt_size(on_server_bytes),
         deleted_count=stats["deleted"],
@@ -554,6 +586,11 @@ def download_from_tg():
 
     if not pending:
         return jsonify({"ok": False, "error": "Нет файлов для скачивания"}), 400
+
+    expected = sum(_expected_size(entry) for entry in pending)
+    problem = _space_problem(expected, _disk_usage()["free"], _reserve_bytes())
+    if problem:
+        return jsonify({"ok": False, "error": problem}), 400
 
     run_background(
         downloader.download_course(course_id, course["chat_id"], pending, course_dir,

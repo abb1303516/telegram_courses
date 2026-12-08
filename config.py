@@ -21,6 +21,9 @@ class Config:
     PORT = int(os.getenv("PORT", "8080"))
     DOWNLOAD_DIR = os.path.abspath(os.getenv("DOWNLOAD_DIR", "./downloads"))
     DATA_FILE = os.path.abspath(os.getenv("DATA_FILE", "./data.json"))
+    # The app never takes the last free megabytes: downloads stop while this
+    # much space is still left for the OS (logs, packages, temp files).
+    MIN_FREE_MB = int(os.getenv("MIN_FREE_MB", "2048"))
     URL_PREFIX = os.getenv("URL_PREFIX", "")
     PROXY = os.getenv("PROXY", "")  # e.g. http://host:port or socks5://user:pass@host:port
     # Separate connections per large file; 1 = single stream (Telethon's own path)

@@ -33,7 +33,7 @@
             <div class="storage-bar">
                 <span class="storage-item">на сервере: <b>{{ on_server_bytes }}</b> ({{ on_server_count }})</span>
                 <span class="storage-item">свободно: <b>{{ disk_free_fmt }}</b> из {{ disk_total_fmt }}</span>
-                {% if pending_count %}<span class="storage-item">не скачано: <b>{{ pending_count }}</b></span>{% endif %}
+                {% if pending_count %}<span class="storage-item{{ ' storage-warn' if space_problem else '' }}" title="{{ space_problem or '' }}">не скачано: <b>{{ pending_count }}</b> ({{ pending_fmt }})</span>{% endif %}
                 {% if deleted_count %}<span class="storage-item">удалено: <b>{{ deleted_count }}</b></span>{% endif %}
                 {% if downloading_count %}<span class="storage-item">качается: <b>{{ downloading_count }}</b></span>{% endif %}
                 {% if partial_count %}<span class="storage-item">недокачано: <b>{{ partial_count }}</b></span>{% endif %}
