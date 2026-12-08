@@ -35,7 +35,8 @@
                 <span class="storage-item">свободно: <b>{{ disk_free_fmt }}</b> из {{ disk_total_fmt }}</span>
                 {% if pending_count %}<span class="storage-item">не скачано: <b>{{ pending_count }}</b></span>{% endif %}
                 {% if deleted_count %}<span class="storage-item">удалено: <b>{{ deleted_count }}</b></span>{% endif %}
-                {% if partial_count %}<span class="storage-item">качается: <b>{{ partial_count }}</b></span>{% endif %}
+                {% if downloading_count %}<span class="storage-item">качается: <b>{{ downloading_count }}</b></span>{% endif %}
+                {% if partial_count %}<span class="storage-item">недокачано: <b>{{ partial_count }}</b></span>{% endif %}
                 {% if extra_count %}<span class="storage-item storage-warn">лишних на диске: <b>{{ extra_count }}</b> ({{ extra_bytes }})</span>{% endif %}
             </div>
 
@@ -184,8 +185,10 @@
                         <span class="file-date">{{ f.date_fmt }}</span>
                         {% if f.state == 'on_server' %}
                         <span class="badge badge-ok">на сервере</span>
-                        {% elif f.state == 'partial' %}
+                        {% elif f.state == 'downloading' %}
                         <span class="badge badge-warn">качается</span>
+                        {% elif f.state == 'partial' %}
+                        <span class="badge badge-pending">недокачан</span>
                         {% elif f.state == 'empty' %}
                         <span class="badge badge-warn">пустой файл</span>
                         {% elif f.state == 'deleted' %}

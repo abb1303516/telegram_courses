@@ -352,9 +352,12 @@ def index():
     deleted = course.get("deleted") or {}
     thumbs_dir = os.path.join(course_dir, ".thumbs")
     files = []
-    stats = {"on_server": 0, "missing": 0, "deleted": 0, "partial": 0, "empty": 0,
-             "text": 0}
+    stats = {"on_server": 0, "missing": 0, "deleted": 0, "downloading": 0, "partial": 0,
+             "empty": 0, "text": 0}
     on_server_bytes = 0
+
+    progress = downloader.progress.get(course_id, {})
+    active_file = progress.get("current_file") if progress.get("status") == "downloading" else None
 
     for f in course.get("files", []):
         # Format date for display (common to all entry types)
@@ -367,13 +370,17 @@ def index():
             except (ValueError, TypeError):
                 pass
 
+        filename = f.get("filename") or ""
         state, size_on_disk = _entry_state(course_dir, f, deleted)
+        # A .part file alone means nothing: it is either the file being written
+        # right now or the leftover of a killed run. Only the first is "качается".
+        if state == "partial" and filename and filename == active_file:
+            state = "downloading"
         if state in stats:
             stats[state] += 1
         if state == "on_server":
             on_server_bytes += size_on_disk
 
-        filename = f.get("filename") or ""
         has_thumb = bool(filename) and state != "text" and os.path.isfile(
             os.path.join(thumbs_dir, filename + ".jpg")
         )
@@ -390,7 +397,6 @@ def index():
     known = {f["filename"] for f in files if f.get("filename")}
     extra_count, extra_bytes = _list_extra(course_dir, known)
     disk = _disk_usage()
-    progress = downloader.progress.get(course_id, {})
 
     return render_template(
         "main.html",
@@ -402,6 +408,7 @@ def index():
         on_server_count=stats["on_server"],
         on_server_bytes=_fmt_size(on_server_bytes),
         deleted_count=stats["deleted"],
+        downloading_count=stats["downloading"],
         partial_count=stats["partial"],
         extra_count=extra_count,
         extra_bytes=_fmt_size(extra_bytes),
@@ -735,6 +742,18 @@ def delete_file():
 
 if __name__ == "__main__":
     os.makedirs(Config.DOWNLOAD_DIR, exist_ok=True)
+
+    # Downloads have no resume, so a .part file that exists before this process
+    # started is garbage: it wastes space and makes the page show a file as
+    # "качается" when nothing is being downloaded.
+    for _root, _dirs, _names in os.walk(Config.DOWNLOAD_DIR):
+        for _name in _names:
+            if _name.endswith(".part"):
+                try:
+                    os.remove(os.path.join(_root, _name))
+                    logger.info(f"Removed stale partial: {_name}")
+                except OSError as e:
+                    logger.warning(f"Could not remove stale partial {_name}: {e}")
 
     try:
         run_async(downloader.connect())
