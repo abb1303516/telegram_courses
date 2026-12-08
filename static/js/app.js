@@ -16,7 +16,19 @@ async function api(url, data) {
         },
         body: JSON.stringify(data),
     });
-    return res.json();
+
+    // A 403/500 comes back as JSON too, so res.ok must be checked explicitly:
+    // otherwise a rejected request looks exactly like a successful one.
+    let payload = null;
+    try { payload = await res.json(); } catch (e) { payload = null; }
+
+    if (!res.ok) {
+        throw new Error((payload && payload.error) || ('Ошибка ' + res.status));
+    }
+    if (payload === null) {
+        throw new Error('Некорректный ответ сервера');
+    }
+    return payload;
 }
 
 /* -- Telegram Connect (admin page) -- */
@@ -241,16 +253,21 @@ function pollProgress() {
                 var cb2 = document.getElementById('btnCancelDownload');
                 if (cb2) cb2.style.display = 'none';
                 document.getElementById('progressBar').style.width = '100%';
+
+                var saved = (typeof data.saved === 'number') ? data.saved : data.done;
                 document.getElementById('progressText').textContent =
-                    'Готово! Скачано ' + data.done + (data.total > 1 ? ' файлов.' : ' файл.');
+                    'Обработано ' + data.done + ' из ' + data.total +
+                    ', сохранено ' + saved + '.';
                 document.getElementById('progressFile').textContent = '';
 
                 if (data.errors && data.errors.length > 0) {
+                    // Do not reload: the reload would wipe the only report of
+                    // what went wrong, leaving the same picture as success.
                     document.getElementById('progressText').textContent +=
-                        ' (ошибок: ' + data.errors.length + ')';
+                        ' Ошибок: ' + data.errors.length + ' — подробности в журнале сервера.';
+                } else {
+                    setTimeout(() => location.reload(), 2000);
                 }
-
-                setTimeout(() => location.reload(), 2000);
             }
         } catch (e) {
             // ignore polling errors
@@ -363,7 +380,7 @@ async function bulkDownload() {
     // Filter to only files on server
     const onServer = checked.filter(name => {
         const row = document.querySelector('.file-row[data-filename="' + CSS.escape(name) + '"]');
-        return row && row.dataset.onServer === 'true';
+        return row && row.dataset.state === 'on_server';
     });
 
     if (onServer.length === 0) {
@@ -392,7 +409,7 @@ async function bulkDownloadTG() {
     const checked = getChecked();
     const pending = checked.filter(name => {
         const row = document.querySelector('.file-row[data-filename="' + CSS.escape(name) + '"]');
-        return row && row.dataset.onServer === 'false';
+        return row && row.dataset.state !== 'on_server';
     });
 
     if (pending.length === 0) {
@@ -433,7 +450,7 @@ async function bulkDelete() {
     const checked = getChecked();
     const onServer = checked.filter(name => {
         const row = document.querySelector('.file-row[data-filename="' + CSS.escape(name) + '"]');
-        return row && row.dataset.onServer === 'true';
+        return row && (row.dataset.state === 'on_server' || row.dataset.state === 'empty');
     });
 
     if (onServer.length === 0) {
@@ -443,12 +460,22 @@ async function bulkDelete() {
 
     if (!confirm('Удалить ' + onServer.length + ' файлов с сервера?')) return;
 
-    for (const filename of onServer) {
-        try {
-            await api('./api/file/delete', { filename });
-        } catch (e) {
-            // continue
-        }
+    // One request for the whole list: N separate requests left the page in an
+    // unknown state when one of them failed or the tab was closed midway.
+    let data;
+    try {
+        data = await api('./api/file/delete', { filenames: onServer });
+    } catch (e) {
+        alert('Ошибка удаления: ' + e.message);
+        return;
+    }
+
+    if (data.errors && data.errors.length > 0) {
+        const first = data.errors.slice(0, 5)
+            .map(err => err.file + ': ' + err.error).join('\n');
+        alert('Удалено: ' + data.removed + ', ошибок: ' + data.errors.length + '\n\n' + first);
+    } else {
+        alert('Удалено: ' + data.removed);
     }
 
     location.reload();

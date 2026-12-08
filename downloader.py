@@ -301,10 +301,13 @@ class TelegramDownloader:
             logger.warning(f"Closing download connections failed: {e}")
 
     async def _download_message(self, message, filepath: str, course_id: str,
-                                pool: SenderPool | None):
+                                pool: SenderPool | None, is_deleted=None) -> bool:
         """Download message media into filepath. Writes to a .part file and
         renames on success: a preallocated or interrupted file never shows
-        up under the real name, and a failed re-download keeps the old copy."""
+        up under the real name, and a failed re-download keeps the old copy.
+
+        Returns False, writing nothing, when the file was deleted from the
+        catalog while it was in flight: the run must not resurrect it."""
         part_path = filepath + ".part"
         self._cleanup_partial(part_path)
         progress_cb = self._make_progress_cb(course_id)
@@ -320,7 +323,12 @@ class TelegramDownloader:
                     await self._download_single_stream(message, part_path, progress_cb)
             else:
                 await self._download_single_stream(message, part_path, progress_cb)
+            if is_deleted is not None and is_deleted(os.path.basename(filepath)):
+                self._cleanup_partial(part_path)
+                logger.info(f"Deleted during download, discarded: {os.path.basename(filepath)}")
+                return False
             os.replace(part_path, filepath)
+            return True
         except BaseException:
             self._cleanup_partial(part_path)
             raise
@@ -333,7 +341,8 @@ class TelegramDownloader:
             raise RuntimeError(f"Telegram не отдал файл (получено: {result})")
 
     async def download_single(self, course_id: str, chat_id: int, msg_id: int,
-                              filename: str, file_size: int, course_dir: str):
+                              filename: str, file_size: int, course_dir: str,
+                              is_deleted=None):
         """Download a single file by message ID (async, updates progress)."""
         if self.downloading:
             raise RuntimeError("Another download is already in progress")
@@ -346,6 +355,7 @@ class TelegramDownloader:
         self.progress[course_id] = {
             "total": 1,
             "done": 0,
+            "saved": 0,
             "current_file": filename,
             "status": "downloading",
             "bytes_done": 0,
@@ -363,8 +373,10 @@ class TelegramDownloader:
             entity = await self.client.get_entity(chat_id)
             message = await self.client.get_messages(entity, ids=msg_id)
             if message and message.media:
-                await self._download_message(message, filepath, course_id, pool)
-                logger.info(f"Downloaded: {filename}")
+                if await self._download_message(message, filepath, course_id, pool,
+                                                is_deleted):
+                    logger.info(f"Downloaded: {filename}")
+                    self.progress[course_id]["saved"] = 1
                 self.progress[course_id]["done"] = 1
         except DownloadCancelled:
             logger.info(f"Download cancelled: {filename}")
@@ -382,7 +394,8 @@ class TelegramDownloader:
             await self._close_pool(pool)
 
     async def download_course(self, course_id: str, chat_id: int,
-                              file_list: list[dict], course_dir: str):
+                              file_list: list[dict], course_dir: str,
+                              is_deleted=None):
         """Download all files from file_list. Updates self.progress as it goes."""
         if self.downloading:
             raise RuntimeError("Another download is already in progress")
@@ -395,6 +408,7 @@ class TelegramDownloader:
         self.progress[course_id] = {
             "total": total,
             "done": 0,
+            "saved": 0,
             "current_file": "",
             "status": "downloading",
             "bytes_done": 0,
@@ -425,6 +439,7 @@ class TelegramDownloader:
                 if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
                     if file_info["size"] == 0 or os.path.getsize(filepath) >= file_info["size"]:
                         self.progress[course_id]["done"] = i + 1
+                        self.progress[course_id]["saved"] += 1
                         continue
 
                 self.progress[course_id]["current_file"] = filename
@@ -434,8 +449,14 @@ class TelegramDownloader:
                 try:
                     message = await self.client.get_messages(entity, ids=file_info["msg_id"])
                     if message and message.media:
-                        await self._download_message(message, filepath, course_id, pool)
-                        logger.info(f"Downloaded: {filename}")
+                        if await self._download_message(message, filepath, course_id, pool,
+                                                        is_deleted):
+                            logger.info(f"Downloaded: {filename}")
+                            self.progress[course_id]["saved"] += 1
+                    else:
+                        self.progress[course_id]["errors"].append(
+                            {"file": filename, "error": "Сообщение недоступно в Telegram"}
+                        )
                 except DownloadCancelled:
                     logger.info(f"Download cancelled during: {filename}")
                     cancelled = True

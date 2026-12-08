@@ -328,8 +328,24 @@ body.main-page .container {
 
 .file-row:last-child { border-bottom: none; }
 .file-row:hover { background: #fafafa; }
-.file-pending { opacity: 0.5; }
+.file-missing { opacity: 0.5; }
+.file-deleted { opacity: 0.55; }
+.file-empty, .file-partial { opacity: 0.7; }
 .file-row.selected { background: #eff6ff; }
+
+/* -- Storage summary -- */
+.storage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 0 2px;
+    margin-bottom: 12px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+
+.storage-item b { color: var(--text); font-weight: 700; }
+.storage-warn, .storage-warn b { color: var(--yellow); }
 
 .file-check {
     flex-shrink: 0;
@@ -539,7 +555,7 @@ body.main-page .container {
 }
 
 /* -- Badges -- */
-.badge, .badge-ok, .badge-warn, .badge-pending {
+.badge, .badge-ok, .badge-warn, .badge-pending, .badge-deleted {
     display: inline-block;
     padding: 2px 8px;
     border-radius: 100px;
@@ -550,6 +566,7 @@ body.main-page .container {
 .badge-ok { background: var(--green-bg); color: var(--green); }
 .badge-warn { background: var(--yellow-bg); color: var(--yellow); }
 .badge-pending { background: #f0f0f0; color: var(--text-muted); }
+.badge-deleted { background: var(--red-bg); color: var(--red); }
 
 /* -- Forms -- */
 .form-group {

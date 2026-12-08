@@ -14,7 +14,7 @@
             <header class="header">
                 <div class="header-left">
                     <h1>{{ course.title }}</h1>
-                    <span class="file-count">{{ files|length }} файлов</span>
+                    <span class="file-count">{{ on_server_count }} на сервере из {{ entry_count }}</span>
                 </div>
                 <div class="header-right">
                     <button class="btn btn-secondary" id="btnRescan" onclick="rescan()">
@@ -29,6 +29,15 @@
                     </form>
                 </div>
             </header>
+
+            <div class="storage-bar">
+                <span class="storage-item">на сервере: <b>{{ on_server_bytes }}</b> ({{ on_server_count }})</span>
+                <span class="storage-item">свободно: <b>{{ disk_free_fmt }}</b> из {{ disk_total_fmt }}</span>
+                {% if pending_count %}<span class="storage-item">не скачано: <b>{{ pending_count }}</b></span>{% endif %}
+                {% if deleted_count %}<span class="storage-item">удалено: <b>{{ deleted_count }}</b></span>{% endif %}
+                {% if partial_count %}<span class="storage-item">качается: <b>{{ partial_count }}</b></span>{% endif %}
+                {% if extra_count %}<span class="storage-item storage-warn">лишних на диске: <b>{{ extra_count }}</b> ({{ extra_bytes }})</span>{% endif %}
+            </div>
 
             {% if not tg_connected %}
             <div class="alert alert-warn">
@@ -128,9 +137,9 @@
                 </div>
             </div>
             {% else %}
-            <div class="file-row {{ 'file-on-server' if f.on_server else 'file-pending' }}"
+            <div class="file-row {{ 'file-on-server' if f.state == 'on_server' else 'file-' + f.state }}"
                  data-filename="{{ f.filename }}"
-                 data-on-server="{{ 'true' if f.on_server else 'false' }}"
+                 data-state="{{ f.state }}"
                  data-date="{{ f.date }}"
                  data-size="{{ f.size }}"
                  data-type="{{ f.type }}">
@@ -171,10 +180,18 @@
                     <span class="file-caption" title="{{ f.caption }}">{{ f.caption }}</span>
                     {% endif %}
                     <span class="file-meta">
-                        {{ f.local_size if f.on_server else f.size_fmt }}
+                        {{ f.local_size if f.state == 'on_server' else f.size_fmt }}
                         <span class="file-date">{{ f.date_fmt }}</span>
-                        {% if not f.on_server %}
-                        <span class="badge-pending">в Telegram</span>
+                        {% if f.state == 'on_server' %}
+                        <span class="badge badge-ok">на сервере</span>
+                        {% elif f.state == 'partial' %}
+                        <span class="badge badge-warn">качается</span>
+                        {% elif f.state == 'empty' %}
+                        <span class="badge badge-warn">пустой файл</span>
+                        {% elif f.state == 'deleted' %}
+                        <span class="badge badge-deleted">удалён</span>
+                        {% else %}
+                        <span class="badge badge-pending">в Telegram</span>
                         {% endif %}
                     </span>
                 </div>

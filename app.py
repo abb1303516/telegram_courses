@@ -9,6 +9,7 @@ import asyncio
 import hmac
 import logging
 import secrets
+import shutil
 import threading
 from functools import wraps
 from datetime import datetime
@@ -189,6 +190,117 @@ def get_course():
     return course_id, courses[course_id], data
 
 
+# -- File state --
+#
+# The disk is the only source of truth about whether a file is present. The
+# catalog (data.json) is the only source of truth about which files exist in
+# the chat. A deletion is recorded in course["deleted"] (msg_id -> timestamp)
+# because otherwise "deleted on purpose" and "never downloaded" are the same
+# state, and a deleted file comes back on the next download run.
+#
+# States: on_server | partial | empty | missing | deleted | text
+
+def _course_dir(course_id: str) -> str:
+    return os.path.join(Config.DOWNLOAD_DIR, course_id)
+
+
+def _fmt_size(size_bytes: int) -> str:
+    return TelegramDownloader.format_size(size_bytes) if size_bytes else "0 Б"
+
+
+def _entry_state(course_dir: str, entry: dict, deleted: dict) -> tuple[str, int]:
+    """Real state of one catalog entry, read from the disk.
+
+    Returns (state, size on disk). The size is non-zero only for on_server.
+    """
+    if entry.get("type") == "text":
+        return "text", 0
+
+    filename = entry.get("filename") or ""
+    if not filename:
+        return "missing", 0
+
+    path = os.path.join(course_dir, filename)
+    if os.path.isfile(path):
+        size = os.path.getsize(path)
+        return ("on_server", size) if size > 0 else ("empty", 0)
+    if os.path.isfile(path + ".part"):
+        return "partial", 0
+    if str(entry.get("msg_id")) in deleted:
+        return "deleted", 0
+    return "missing", 0
+
+
+def _list_extra(course_dir: str, known: set) -> tuple[int, int]:
+    """Files on disk that the catalog does not list (orphans).
+
+    Thumbs live in a subdirectory and .part files belong to a running
+    download, so neither is counted.
+    """
+    count = 0
+    total = 0
+    try:
+        with os.scandir(course_dir) as it:
+            for item in it:
+                if not item.is_file(follow_symlinks=False):
+                    continue
+                if item.name in known or item.name.endswith(".part"):
+                    continue
+                count += 1
+                total += item.stat(follow_symlinks=False).st_size
+    except FileNotFoundError:
+        return 0, 0
+    return count, total
+
+
+def _disk_usage() -> dict:
+    path = Config.DOWNLOAD_DIR
+    if not os.path.isdir(path):
+        path = os.path.dirname(path) or "/"
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return {"total": 0, "used": 0, "free": 0}
+    return {"total": usage.total, "used": usage.used, "free": usage.free}
+
+
+def _pending_entries(course: dict, course_dir: str,
+                     selected: set | None = None) -> list[dict]:
+    """Entries that still need a file: nothing on disk and not deleted."""
+    deleted = course.get("deleted") or {}
+    pending = []
+    for entry in course.get("files", []):
+        filename = entry.get("filename")
+        if not filename:
+            continue
+        if selected is not None and filename not in selected:
+            continue
+        if str(entry.get("msg_id")) in deleted:
+            continue
+        path = os.path.join(course_dir, filename)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            continue
+        pending.append(entry)
+    return pending
+
+
+def _deleted_checker(course_id: str):
+    """Predicate answering "was this file deleted meanwhile?", re-reading the
+    catalog on every call.
+
+    Passed into a download run so that a file deleted while it was in flight is
+    discarded instead of being written back under its real name.
+    """
+    def is_deleted(filename: str) -> bool:
+        course = load_data().get("courses", {}).get(course_id) or {}
+        deleted = course.get("deleted") or {}
+        for entry in course.get("files", []):
+            if entry.get("filename") == filename:
+                return str(entry.get("msg_id")) in deleted
+        return False
+    return is_deleted
+
+
 # -- Auth --
 
 def login_required(f):
@@ -231,16 +343,19 @@ def logout():
 @app.route("/")
 @login_required
 def index():
-    """Main page: file list for the course, or redirect to admin."""
+    """Main page: the real state of every catalog entry, read from the disk."""
     course_id, course, data = get_course()
     if not course:
         return redirect(url_for("admin"))
 
-    course_dir = os.path.join(Config.DOWNLOAD_DIR, course_id)
-    files = []
-    pending_count = 0
-
+    course_dir = _course_dir(course_id)
+    deleted = course.get("deleted") or {}
     thumbs_dir = os.path.join(course_dir, ".thumbs")
+    files = []
+    stats = {"on_server": 0, "missing": 0, "deleted": 0, "partial": 0, "empty": 0,
+             "text": 0}
+    on_server_bytes = 0
+
     for f in course.get("files", []):
         # Format date for display (common to all entry types)
         date_str = f.get("date", "")
@@ -252,32 +367,29 @@ def index():
             except (ValueError, TypeError):
                 pass
 
-        # Text-only message — no file on disk, not counted as pending
-        if f.get("type") == "text":
-            files.append({
-                **f,
-                "on_server": False,
-                "has_thumb": False,
-                "date_fmt": date_fmt,
-            })
-            continue
+        state, size_on_disk = _entry_state(course_dir, f, deleted)
+        if state in stats:
+            stats[state] += 1
+        if state == "on_server":
+            on_server_bytes += size_on_disk
 
-        filepath = os.path.join(course_dir, f["filename"])
-        on_server = os.path.exists(filepath) and os.path.getsize(filepath) > 0
-        if not on_server:
-            pending_count += 1
-        has_thumb = os.path.exists(os.path.join(thumbs_dir, f["filename"] + ".jpg"))
+        filename = f.get("filename") or ""
+        has_thumb = bool(filename) and state != "text" and os.path.isfile(
+            os.path.join(thumbs_dir, filename + ".jpg")
+        )
         files.append({
             **f,
-            "on_server": on_server,
+            "state": state,
+            "on_server": state == "on_server",
             "has_thumb": has_thumb,
             "date_fmt": date_fmt,
-            "local_size": TelegramDownloader.format_size(
-                os.path.getsize(filepath)
-            ) if on_server else "",
-            "size_fmt": TelegramDownloader.format_size(f.get("size", 0)),
+            "local_size": _fmt_size(size_on_disk) if state == "on_server" else "",
+            "size_fmt": _fmt_size(f.get("size", 0)),
         })
 
+    known = {f["filename"] for f in files if f.get("filename")}
+    extra_count, extra_bytes = _list_extra(course_dir, known)
+    disk = _disk_usage()
     progress = downloader.progress.get(course_id, {})
 
     return render_template(
@@ -285,7 +397,16 @@ def index():
         course=course,
         course_id=course_id,
         files=files,
-        pending_count=pending_count,
+        entry_count=len(files) - stats["text"],
+        pending_count=stats["missing"],
+        on_server_count=stats["on_server"],
+        on_server_bytes=_fmt_size(on_server_bytes),
+        deleted_count=stats["deleted"],
+        partial_count=stats["partial"],
+        extra_count=extra_count,
+        extra_bytes=_fmt_size(extra_bytes),
+        disk_free_fmt=_fmt_size(disk["free"]),
+        disk_total_fmt=_fmt_size(disk["total"]),
         progress=progress,
         tg_connected=downloader.connected,
     )
@@ -418,26 +539,18 @@ def download_from_tg():
     if downloader.downloading:
         return jsonify({"ok": False, "error": "Загрузка уже идёт"}), 400
 
-    course_dir = os.path.join(Config.DOWNLOAD_DIR, course_id)
+    course_dir = _course_dir(course_id)
     selected = (request.get_json(silent=True) or {}).get("filenames")
     selected = set(selected) if selected is not None else None
 
-    # Filter to only files not on server (skip text-only entries)
-    pending = []
-    for f in course["files"]:
-        if not f.get("filename"):
-            continue
-        if selected is not None and f["filename"] not in selected:
-            continue
-        filepath = os.path.join(course_dir, f["filename"])
-        if not (os.path.exists(filepath) and os.path.getsize(filepath) > 0):
-            pending.append(f)
+    pending = _pending_entries(course, course_dir, selected)
 
     if not pending:
-        return jsonify({"ok": False, "error": "Нет новых файлов для скачивания"}), 400
+        return jsonify({"ok": False, "error": "Нет файлов для скачивания"}), 400
 
     run_background(
-        downloader.download_course(course_id, course["chat_id"], pending, course_dir)
+        downloader.download_course(course_id, course["chat_id"], pending, course_dir,
+                                   _deleted_checker(course_id))
     )
     return jsonify({"ok": True})
 
@@ -472,11 +585,16 @@ def download_single_from_tg():
     if not file_info:
         return jsonify({"ok": False, "error": "Файл не найден в метаданных"}), 404
 
-    course_dir = os.path.join(Config.DOWNLOAD_DIR, course_id)
+    course_dir = _course_dir(course_id)
+    deleted = course.setdefault("deleted", {})
+    if str(file_info.get("msg_id")) in deleted:
+        deleted.pop(str(file_info["msg_id"]), None)
+        save_data(data)
     run_background(
         downloader.download_single(
             course_id, course["chat_id"], file_info["msg_id"],
-            filename, file_info.get("size", 0), course_dir
+            filename, file_info.get("size", 0), course_dir,
+            _deleted_checker(course_id)
         )
     )
     return jsonify({"ok": True})
@@ -565,19 +683,52 @@ def stream_file(filename):
 @app.route("/api/file/delete", methods=["POST"])
 @login_required
 def delete_file():
+    """Delete one file or a list of files and record the deletion.
+
+    Accepts {filename} or {filenames: [...]}. The tombstone is what keeps a
+    deleted file from being downloaded again on the next run.
+    """
     course_id, course, data = get_course()
     if not course_id:
         return jsonify({"ok": False, "error": "Курс не найден"}), 404
 
-    filename = request.json.get("filename", "")
-    safe_name = os.path.basename(filename)
-    filepath = os.path.join(Config.DOWNLOAD_DIR, course_id, safe_name)
+    payload = request.get_json(silent=True) or {}
+    filenames = payload.get("filenames")
+    if filenames is None:
+        filenames = [payload.get("filename", "")]
+    if not isinstance(filenames, list):
+        return jsonify({"ok": False, "error": "Неверный список файлов"}), 400
 
-    if os.path.exists(filepath):
-        os.remove(filepath)
-        logger.info(f"Deleted: {filepath}")
-        return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "Файл не найден"}), 404
+    course_dir = _course_dir(course_id)
+    by_name = {f.get("filename"): f for f in course.get("files", []) if f.get("filename")}
+    deleted = course.setdefault("deleted", {})
+
+    removed = 0
+    errors = []
+    for raw in filenames:
+        safe_name = os.path.basename(str(raw))
+        if not safe_name:
+            continue
+        filepath = os.path.join(course_dir, safe_name)
+
+        if os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+                removed += 1
+                logger.info(f"Deleted: {filepath}")
+            except OSError as e:
+                errors.append({"file": safe_name, "error": str(e)})
+                logger.error(f"Could not delete {filepath}: {e}")
+                continue
+        else:
+            removed += 1  # already gone, the intent still counts
+
+        entry = by_name.get(safe_name)
+        if entry and entry.get("msg_id") is not None:
+            deleted[str(entry["msg_id"])] = datetime.now().isoformat(timespec="seconds")
+
+    save_data(data)
+    return jsonify({"ok": not errors, "removed": removed, "errors": errors})
 
 
 # -- Main --
